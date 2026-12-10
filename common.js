@@ -25,6 +25,7 @@ const {
 } = require("@saltcorn/markup/tags");
 const User = require("@saltcorn/data/models/user");
 const Table = require("@saltcorn/data/models/table");
+const Field = require("@saltcorn/data/models/field");
 
 const {
   action_url,
@@ -482,6 +483,7 @@ const get_tabulator_columns = async (
       tcol.headerFilter = !!header_filters && "input";
     } else if (column.type === "JoinField") {
       let refNm, targetNm, through, key, type;
+      let isOneHop = false;
       if (column.join_field.includes("->")) {
         const [relation, target] = column.join_field.split("->");
         const [ontable, ref] = relation.split(".");
@@ -493,8 +495,44 @@ const get_tabulator_columns = async (
         refNm = keypath[0];
         targetNm = keypath[keypath.length - 1];
         key = keypath.join("_");
+        isOneHop = keypath.length === 2;
       }
-      if (column.field_type === "File") {
+      // "Click to edit?" on a join like user.name edits the key field (user)
+      // on this row, picking from the referenced rows labelled by the target
+      const editKeyField =
+        column.click_to_edit &&
+        isOneHop &&
+        column.field_type !== "File" &&
+        column.fieldview !== "subfield" &&
+        fields.find((f) => f.name === refNm && f.is_fkey);
+      if (editKeyField) {
+        const optsField = new Field({
+          ...editKeyField,
+          fieldview: undefined,
+          attributes: {
+            ...editKeyField.attributes,
+            summary_field: targetNm,
+            label_formula: undefined,
+          },
+        });
+        await optsField.fill_fkey_options(
+          false,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          req?.user,
+        );
+        tcol = typeToGridType(
+          "Key",
+          optsField,
+          header_filters,
+          { fieldview: "show" },
+          calculators,
+        );
+        tcol.title = column.field_obj?.label || targetNm;
+      } else if (column.field_type === "File") {
         tcol = typeToGridType(
           "File",
           column.field_obj,
@@ -527,7 +565,7 @@ const get_tabulator_columns = async (
 
         tcol.field = key;
       }
-      tcol.editor = false;
+      if (!editKeyField) tcol.editor = false;
       if (typeof tcol.headerFilter === "undefined")
         tcol.headerFilter = !!header_filters;
 
