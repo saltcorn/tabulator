@@ -1561,6 +1561,20 @@ const run = async (table_id, viewname, cfg, state, extraArgs, queriesObj) => {
       rndid,
       table_name: table.name,
       viewname,
+      field_names: fields
+        .filter((f) => !f.calculated && !f.primary_key)
+        .map((f) => f.name),
+      // same rule as the insert check in the API (prepare_insert_row)
+      required_fields: fields
+        .filter(
+          (f) =>
+            f.required &&
+            !f.primary_key &&
+            !f.calculated &&
+            !f.attributes?.default &&
+            !f.attributes?.default_expression,
+        )
+        .map((f) => ({ name: f.name, label: f.label })),
     })});
     if(${!!persistent}) {
       var firstFilter = true;

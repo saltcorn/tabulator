@@ -440,9 +440,62 @@ const storeRowEditing = (cell) => {
   lastRowEdited = { ...cell.getRow().getData() };
 };
 
-const gen_save_row_from_cell =
-  ({ confirm_edits, rndid, hasCalculated, table_name, viewname }) =>
-  (row, cell, noid) => {
+const gen_save_row_from_cell = ({
+  confirm_edits,
+  rndid,
+  hasCalculated,
+  table_name,
+  viewname,
+  field_names = [],
+  required_fields = [],
+}) => {
+  // a row added in the grid is a local draft until its required fields are
+  // filled in; it is then inserted with all its values in one request
+  const insertsInFlight = new WeakMap(); // row data -> fields edited meanwhile
+  const draftNotified = new WeakSet();
+  const pickFields = (row, names) => {
+    const picked = {};
+    names.forEach((nm) => {
+      if (typeof row[nm] !== "undefined") picked[nm] = row[nm];
+    });
+    return picked;
+  };
+  // flags the empty required cells of a draft row and returns their labels;
+  // required fields without an editable column are left to the server
+  const missingRequired = (rowComp, row) => {
+    const labels = {};
+    required_fields.forEach(({ name, label }) => {
+      labels[name] = label || name;
+    });
+    const missing = [];
+    // in grid column order
+    window[`tabulator_table_${rndid}`].getColumns().forEach((col) => {
+      const name = col.getField();
+      if (!labels[name] || !col.getDefinition().editor) return;
+      const v = row[name];
+      const isMissing = v === undefined || v === null || v === "";
+      rowComp
+        .getCell(col)
+        ?.getElement()
+        .classList.toggle("tabulator-validation-fail", isMissing);
+      if (isMissing && !missing.includes(labels[name]))
+        missing.push(labels[name]);
+    });
+    return missing;
+  };
+  const notifyDraft = (row, missing) => {
+    if (draftNotified.has(row) || typeof notifyAlert !== "function") return;
+    draftNotified.add(row);
+    const esc = typeof escapeHtml === "function" ? escapeHtml : (s) => s;
+    notifyAlert({
+      type: "warning",
+      text: `This row will be saved once these are filled in: ${missing
+        .map(esc)
+        .join(", ")}`,
+      remove_delay: 6,
+    });
+  };
+  return (row, cell, noid) => {
     if (confirm_edits) {
       if (cell.isEdited() && !window.confirm("Are you sure?")) {
         cell.clearEdited();
@@ -451,7 +504,7 @@ const gen_save_row_from_cell =
       }
     }
     const isNode = typeof parent.saltcorn?.data === "undefined";
-    const postFn = (saveRow, cb) => {
+    const postFn = (saveRow, cb, onFail) => {
       const url = `/api/${table_name}/` + (noid ? "" : row.id || "");
       if (isNode)
         $.ajax({
@@ -462,14 +515,19 @@ const gen_save_row_from_cell =
             "CSRF-Token": _sc_globalCsrf,
           },
           error: tabulator_error_handler,
-        }).done(cb);
+        })
+          .done(cb)
+          .fail(() => onFail && onFail());
       else
         parent.router
           .resolve({
             pathname: `post${url}`,
             query: new URLSearchParams(saveRow).toString(),
           })
-          .then(cb);
+          .then(cb, (e) => {
+            if (onFail) onFail();
+            throw e;
+          });
     };
     const fld = typeof cell === "string" ? cell : cell.getField();
     const colDef = typeof cell === "string" ? undefined : cell.getColumn().getDefinition();
@@ -487,16 +545,26 @@ const gen_save_row_from_cell =
     }
 
     if (typeof row[fld] === "undefined") return;
-    const saveRow = { [fld]: row[fld] };
-    postFn(saveRow, function (resp) {
-      if (rerender) cell.getRow().reformat();
-      if (resp.success && typeof resp.success === "number" && !row.id && cell) {
-        window[`tabulator_table_${rndid}`].updateRow(cell.getRow(), {
-          id: resp.success,
-        });
+    let saveRow = { [fld]: row[fld] };
+    const rowComp = typeof cell === "string" ? undefined : cell.getRow();
+    const isNewRow = !noid && !row.id && !!rowComp;
+    if (isNewRow) {
+      const queued = insertsInFlight.get(row);
+      if (queued) {
+        // insert not answered yet: send this edit once the row has its id
+        queued.add(fld);
+        return;
       }
+      const missing = missingRequired(rowComp, row);
+      if (missing.length) {
+        notifyDraft(row, missing);
+        return;
+      }
+      saveRow = pickFields(row, field_names);
+      insertsInFlight.set(row, new Set());
+    }
+    const refreshCalculated = (id) => {
       if (hasCalculated && typeof cell !== "string") {
-        let id = noid ? resp.success : row.id;
         view_post(viewname, "get_rows", { state: { id } }, (resp) => {
           const uprow = Array.isArray(resp.success)
             ? resp.success[0]
@@ -515,8 +583,39 @@ const gen_save_row_from_cell =
           }
         });
       }
-    });
+    };
+    postFn(
+      saveRow,
+      function (resp) {
+        if (rerender) cell.getRow().reformat();
+        if (
+          resp.success &&
+          typeof resp.success === "number" &&
+          !row.id &&
+          cell
+        ) {
+          window[`tabulator_table_${rndid}`].updateRow(cell.getRow(), {
+            id: resp.success,
+          });
+        }
+        if (isNewRow) {
+          const queued = insertsInFlight.get(row);
+          insertsInFlight.delete(row);
+          // insert failed: the row stays a draft, the next edit retries
+          if (!row.id) return;
+          if (queued && queued.size) {
+            postFn(pickFields(row, [...queued]), () =>
+              refreshCalculated(row.id)
+            );
+            return;
+          }
+        }
+        refreshCalculated(noid ? resp.success : row.id);
+      },
+      isNewRow ? () => insertsInFlight.delete(row) : undefined
+    );
   };
+};
 
 const sc_tab_downloadEncoder = function (fileContents, mimeType) {
   //fileContents - the unencoded contents of the file
