@@ -1265,6 +1265,20 @@ const run = async (table_id, viewname, cfg, state, extraArgs, queriesObj) => {
   let rowContextMenu = undefined;
   if (context_menu_tabcolumns.length) {
     const menuCode = context_menu_tabcolumns.map((c) => {
+      if (c.cellClick === "__delete_tabulator_row")
+        return `menu.push({
+          label: ${JSON.stringify(
+            i({ class: "far fa-trash-alt me-1" }) + "Delete"
+          )},
+          action: function(e, row){
+            delete_tabulator_row(e, {
+              getColumn: () => ({ getDefinition: () => (${JSON.stringify({
+                formatterParams: c.formatterParams,
+              })}) }),
+              getRow: () => row,
+            });
+          }
+        });`;
       if (c.formatter === "html" || !c.formatter)
         return `menu.push({
           label: component.getData().${c.field},
